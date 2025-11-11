@@ -416,6 +416,10 @@ def delete_category(cat_id: int) -> None:
 def update_category_budget(cat_id: int, limit: float) -> None:
     execute("UPDATE categories SET budget_limit = ? WHERE id = ?", (limit, cat_id))
 
+def update_category_emoji(cat_id: int, emoji: str) -> None:
+    """Update the emoji for a category."""
+    execute("UPDATE categories SET emoji = ? WHERE id = ?", (emoji.strip(), cat_id))
+
 # ==================== TRANSACTION FUNCTIONS ====================
 def get_transactions_df(start_iso: str, end_iso: str, category_id: Optional[int] = None) -> pd.DataFrame:
     if category_id:
@@ -445,7 +449,7 @@ def get_transactions_df(start_iso: str, end_iso: str, category_id: Optional[int]
         df = fetch_df(query, (start_iso, end_iso))
     
     if not df.empty:
-        df["date"] = pd.to_datetime(df["date"]).dt.date
+        df["date"] = pd.to_datetime(df["date"]).dt.strftime("%d-%m-%Y")
         df["type"] = df["type"].str.lower()
     return df
 
@@ -459,6 +463,104 @@ def add_transaction(tdate_iso: str, ttype: str, amount: float,
 
 def delete_transaction(txn_id: int) -> None:
     execute("DELETE FROM transactions WHERE id = ?", (txn_id,))
+
+def get_transaction(txn_id: int) -> Optional[Dict[str, Any]]:
+    """Return a single transaction as a dict or None if not found."""
+    df = fetch_df("SELECT id, tdate, ttype, amount, note, category_id, created_at FROM transactions WHERE id = ?", (txn_id,))
+    if df.empty:
+        return None
+    row = df.iloc[0].to_dict()
+    return row
+
+def update_transaction(txn_id: int, tdate_iso: str, ttype: str, amount: float, category_id: Optional[int], note: str) -> None:
+    """Update an existing transaction row."""
+    execute(
+        """UPDATE transactions
+           SET tdate = ?, ttype = ?, amount = ?, note = ?, category_id = ?
+           WHERE id = ?""",
+        (tdate_iso, ttype.lower(), float(amount), note.strip(), category_id, txn_id)
+    )
+
+# ==================== TRANSACTION UI HELPERS ====================
+
+def render_edit_transaction_form(txn_id: int) -> None:
+    """Render an edit form for a transaction (prefilled). Updates DB on save.
+
+    The form allows editing date, type, category, amount, note and optionally the
+    category emoji (which updates the category's emoji if provided).
+    """
+    txn = get_transaction(txn_id)
+    if txn is None:
+        st.warning("Transaction not found.")
+        return
+
+    st.subheader("Edit Transaction")
+    cats = get_categories_df()
+    cat_map = {f"{r['emoji']} {r['name']}": r['id'] for _, r in cats.iterrows()}
+    cat_options = ["None"] + list(cat_map.keys())
+
+    try:
+        default_date = datetime.strptime(txn['tdate'], "%Y-%m-%d").date()
+    except Exception:
+        default_date = date.today()
+
+    # Resolve default type capitalization
+    default_type = txn.get('ttype') if txn.get('ttype') else txn.get('type') if txn.get('type') else 'expense'
+    default_type = default_type.capitalize()
+
+    # Resolve default category string
+    default_cat = "None"
+    if txn.get('category_id') is not None and not pd.isna(txn.get('category_id')):
+        match = cats[cats['id'] == int(txn['category_id'])]
+        if not match.empty:
+            default_cat = f"{match.iloc[0]['emoji']} {match.iloc[0]['name']}"
+
+    # Pre-fill emoji with category emoji (user can change it)
+    pre_emoji = ""
+    if default_cat != "None":
+        pre_emoji = default_cat.split(" ", 1)[0]
+
+    with st.form(f"edit_txn_{txn_id}"):
+        e_date = st.date_input("Date", value=default_date)
+        e_type = st.selectbox("Type", ["Expense", "Income"], index=0 if default_type.lower() == 'expense' else 1)
+        e_amount = st.number_input("Amount (₹)", value=float(txn.get('amount', 0.0)), min_value=0.0, step=1.0)
+        chosen = st.selectbox("Category", cat_options, index=cat_options.index(default_cat) if default_cat in cat_options else 0)
+        e_emoji = st.text_input("Emoji (optional)", value=pre_emoji)
+        e_note = st.text_area("Note (optional)", value=txn.get('note', ""))
+
+        save = st.form_submit_button("Save Changes")
+        cancel = st.form_submit_button("Cancel")
+
+        if save:
+            category_id = cat_map.get(chosen) if chosen != "None" else None
+            # Update transaction
+            update_transaction(int(txn_id), iso(e_date), e_type.lower(), float(e_amount), category_id, e_note)
+            # If emoji provided and category selected, update the category emoji
+            if e_emoji and category_id:
+                update_category_emoji(category_id, e_emoji)
+            st.success("Transaction updated.")
+            # Clear edit state and rerun
+            if 'edit_txn_id' in st.session_state:
+                del st.session_state['edit_txn_id']
+            st.rerun()
+
+        if cancel:
+            if 'edit_txn_id' in st.session_state:
+                del st.session_state['edit_txn_id']
+            st.rerun()
+
+
+def render_delete_transaction_form(txn_id: int) -> None:
+    """Render a small delete confirmation form for a transaction."""
+    with st.form(f"del_txn_{txn_id}"):
+        if st.form_submit_button("Delete"):
+            delete_transaction(int(txn_id))
+            st.success("Transaction deleted.")
+            # Ensure edit state cleared if it referenced this txn
+            if st.session_state.get('edit_txn_id') == txn_id:
+                del st.session_state['edit_txn_id']
+            st.rerun()
+
 
 # ==================== ANALYTICS FUNCTIONS ====================
 def monthly_summary(d: date) -> Tuple[float, float, float]:
@@ -631,34 +733,7 @@ def page_dashboard(filters: Dict):
             if fig:
                 st.plotly_chart(fig, use_container_width=True)
     
-    st.divider()
-    
-    # Recent transactions table
-    st.subheader("📋 Recent Transactions")
-    df = get_transactions_df(iso(filters["start"]), iso(filters["end"]))
-    
-    if df.empty:
-        st.info("No transactions found for the selected period.")
-    else:
-        # Filter by category if selected
-        if filters.get("category") and filters["category"] != "All":
-            df = df[df["category"] == filters["category"]]
-        
-        # Search filter
-        if filters.get("search"):
-            df = df[
-                df["note"].str.contains(filters["search"], case=False, na=False) |
-                df["category"].str.contains(filters["search"], case=False, na=False)
-            ]
-        
-        if df.empty:
-            st.info("No matching transactions.")
-        else:
-            display_cols = ["date", "type", "category", "amount", "note"]
-            display_df = df[display_cols].copy()
-            display_df["amount"] = display_df["amount"].apply(lambda x: f"₹{x:,.2f}")
-            
-            st.dataframe(display_df, use_container_width=True)
+    # End of charts section (Recent Transactions removed per UI update)
 
 # ==================== PAGE: ADD TRANSACTION ====================
 def page_add_transaction():
@@ -763,30 +838,103 @@ def page_history(filters: Dict):
         st.info("No transactions found.")
         return
     
-    # Display options
-    view_type = st.radio("View", ["Table", "Timeline"], horizontal=True)
-    
-    if view_type == "Table":
-        display_cols = ["date", "type", "category", "emoji", "amount", "note"]
-        display_df = df[display_cols].copy()
-        display_df["amount"] = display_df["amount"].apply(lambda x: f"₹{x:,.2f}")
-        
-        st.dataframe(display_df, use_container_width=True)
-    
-    else:  # Timeline
+    # Check if user is editing a transaction
+    edit_id = st.session_state.get("edit_txn_id")
+    if edit_id:
+        render_edit_transaction_form(int(edit_id))
+        st.divider()
+
+    # Display options: choose between Table (desktop-friendly) and Cards (mobile-friendly)
+    view_mode = st.radio("Display", ["Cards (mobile)", "Table (desktop)"], index=0, horizontal=True)
+
+    def render_history_cards(df: pd.DataFrame) -> None:
+        """Render transactions as compact card-style items in a 2-column grid.
+
+        This layout stacks naturally on small screens (Streamlit will stack columns)
+        and avoids wide tables that overflow on mobile.
+        """
+        cols = st.columns(2)
+        i = 0
         for _, row in df.iterrows():
-            with st.container():
-                col1, col2, col3 = st.columns([1, 3, 1])
-                with col1:
-                    st.markdown(f"### {row['emoji']}")
-                with col2:
-                    st.markdown(f"**{row['category']}** - {row['date']}")
-                    st.caption(row['note'] if row['note'] else "No description")
-                with col3:
-                    color = "#10b981" if row['type'] == "income" else "#ef4444"
-                    st.markdown(f"<h4 style='color: {color}'>₹{row['amount']:,.0f}</h4>", 
-                               unsafe_allow_html=True)
-                st.divider()
+            col = cols[i % 2]
+            with col:
+                # Card-style container
+                st.markdown(
+                    f"""
+                    <div style='background:#1f2937;padding:12px;border-radius:8px;margin-bottom:10px;'>
+                        <div style='display:flex;justify-content:space-between;align-items:center;'>
+                            <div style='font-weight:700;color:#fff'>{row['category']} {row.get('emoji','')}</div>
+                            <div style='color:#9ca3af'>{row['date']}</div>
+                        </div>
+                        <div style='margin-top:8px;color:#d1d5db'>{row.get('note','') or '—'}</div>
+                        <div style='display:flex;justify-content:space-between;align-items:center;margin-top:10px;'>
+                            <div style='font-size:1.05em;font-weight:700;color:#fff'>₹{row.get('amount',0):,.2f}</div>
+                            <div>
+                                <button id='edit_{int(row['id'])}' style='margin-right:6px;padding:6px 10px;border-radius:6px;background:#4f46e5;color:white;border:none;'>✏️</button>
+                                <button id='del_{int(row['id'])}' style='padding:6px 10px;border-radius:6px;background:#dc2626;color:white;border:none;'>🗑️</button>
+                            </div>
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+                # Provide functional buttons below the HTML card for Streamlit interactivity
+                row_col1, row_col2 = st.columns([1,1])
+                with row_col1:
+                    if st.button("Edit", key=f"card_edit_{int(row['id'])}"):
+                        st.session_state['edit_txn_id'] = int(row['id'])
+                        st.rerun()
+                with row_col2:
+                    with st.form(f"card_del_{int(row['id'])}"):
+                        if st.form_submit_button("Delete"):
+                            delete_transaction(int(row['id']))
+                            st.success("Transaction deleted.")
+                            if st.session_state.get('edit_txn_id') == int(row['id']):
+                                del st.session_state['edit_txn_id']
+                            st.rerun()
+
+            i += 1
+
+    if view_mode.startswith("Cards"):
+        render_history_cards(df)
+    else:
+        # Table view (keeps inline actions) - suitable for wider screens
+        st.subheader("📋 All Transactions (Table View)")
+        # Table-like header
+        hcol_date, hcol_type, hcol_cat, hcol_note, hcol_amt, hcol_actions = st.columns([1.2, 0.8, 1.5, 2.5, 1, 1.2])
+        hcol_date.markdown("**Date**")
+        hcol_type.markdown("**Type**")
+        hcol_cat.markdown("**Category**")
+        hcol_note.markdown("**Note**")
+        hcol_amt.markdown("**Amount**")
+        hcol_actions.markdown("**Actions**")
+
+        st.divider()
+
+        for _, row in df.iterrows():
+            col_date, col_type, col_cat, col_note, col_amt, col_actions = st.columns([1.2, 0.8, 1.5, 2.5, 1, 1.2])
+            col_date.write(str(row['date']))
+            type_color = "#10b981" if row['type'] == "income" else "#ef4444"
+            col_type.markdown(f"<span style='color: {type_color}; font-weight: bold;'>{row['type'].capitalize()}</span>", unsafe_allow_html=True)
+            col_cat.write(f"{row.get('emoji','')} {row.get('category','')}")
+            col_note.write(row.get('note','') or "—")
+            col_amt.write(f"₹{row.get('amount',0):,.2f}")
+            with col_actions:
+                action_col1, action_col2 = st.columns(2)
+                with action_col1:
+                    if st.button("✏️", key=f"edit_{int(row['id'])}", help="Edit transaction"):
+                        st.session_state['edit_txn_id'] = int(row['id'])
+                        st.rerun()
+                with action_col2:
+                    with st.form(f"del_txn_{int(row['id'])}"):
+                        if st.form_submit_button("🗑️", help="Delete transaction"):
+                            delete_transaction(int(row['id']))
+                            st.success("Transaction deleted.")
+                            if st.session_state.get('edit_txn_id') == int(row['id']):
+                                del st.session_state['edit_txn_id']
+                            st.rerun()
+
 
 # ==================== PAGE: SETTINGS ====================
 def page_settings():
