@@ -250,6 +250,26 @@ def apply_custom_styling():
 
 apply_custom_styling()
 
+# Compatibility helper: use st.color_input when available, otherwise fall back to st.color_picker
+def color_input_compat(label: str, value: str = "#667eea", key: Optional[str] = None, **kwargs) -> str:
+    """Use st.color_input if available, otherwise fall back to st.color_picker.
+
+    This keeps the app working on Streamlit versions that don't expose
+    `st.color_input` while preserving the newer API when available.
+    """
+    if hasattr(st, "color_input"):
+        try:
+            return st.color_input(label, value=value, key=key, **kwargs)
+        except TypeError:
+            # Some versions may have a slightly different signature
+            return st.color_input(label, value=value)
+    else:
+        # Older Streamlit versions provide color_picker with a similar signature
+        try:
+            return st.color_picker(label, value, key=key)
+        except TypeError:
+            return st.color_picker(label, value)
+
 # ==================== DATABASE SETUP ====================
 DB_PATH = "budget.db"
 
@@ -785,7 +805,7 @@ def page_settings():
             with col2:
                 emoji = st.text_input("Emoji", "📦")
             with col3:
-                color = st.color_input("Color", "#667eea")
+                color = color_input_compat("Color", "#667eea")
             
             if st.form_submit_button("Add Category"):
                 if name.strip():
