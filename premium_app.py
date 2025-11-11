@@ -21,6 +21,67 @@ from matplotlib.patches import Rectangle
 import plotly.express as px
 import plotly.graph_objects as go
 
+# === ADDED: authentication & per-user DB imports ===
+try:
+    import streamlit_authenticator as stauth
+    from streamlit_authenticator import Hasher
+except Exception:
+    stauth = None
+    Hasher = None
+
+import hashlib
+
+
+# === SESSION & ACCESS CONTROL HELPERS ===
+def require_login():
+    """
+    Decorator/check function to require user login.
+    If user is not logged in, show login screen and stop execution.
+    Call this at the START of any protected page function.
+    """
+    if "username" not in st.session_state or not st.session_state.get("username"):
+        st.error("❌ Access Denied: Please log in first.")
+        st.info("👈 Use the sidebar to login or create an account.")
+        st.stop()
+
+
+def init_session_state():
+    """
+    Initialize session state on app startup.
+    Ensures 'username' key exists (may be None if not logged in).
+    """
+    if "username" not in st.session_state:
+        st.session_state["username"] = None
+    if "logged_in" not in st.session_state:
+        st.session_state["logged_in"] = False
+
+
+def is_logged_in() -> bool:
+    """Check if user is currently logged in."""
+    return "username" in st.session_state and bool(st.session_state.get("username"))
+
+
+def login_user(username: str):
+    """
+    Log in a user by setting session state.
+    Call this after successful authentication.
+    """
+    st.session_state["username"] = username
+    st.session_state["logged_in"] = True
+
+
+def logout_user():
+    """
+    Log out the current user and clear all session data.
+    Call this when user clicks Logout button.
+    """
+    # Clear all session state variables
+    for key in list(st.session_state.keys()):
+        del st.session_state[key]
+    st.session_state["username"] = None
+    st.session_state["logged_in"] = False
+
+
 try:
     from sklearn.feature_extraction.text import TfidfVectorizer
     from sklearn.naive_bayes import MultinomialNB
@@ -285,6 +346,124 @@ def fetch_df(query: str, params: Tuple = ()) -> pd.DataFrame:
     with get_conn() as conn:
         return pd.read_sql_query(query, conn, params=params)
 
+# === ADDED: Per-user SQLite DB helpers ===
+USER_DB_PATH = "user_data.db"
+
+def get_user_conn() -> sqlite3.Connection:
+    # allow multithreaded access for Streamlit
+    return sqlite3.connect(USER_DB_PATH, check_same_thread=False)
+
+def execute_user(query: str, params: Tuple = ()) -> None:
+    with get_user_conn() as conn:
+        conn.execute(query, params)
+        conn.commit()
+
+def fetch_user_df(query: str, params: Tuple = ()) -> pd.DataFrame:
+    with get_user_conn() as conn:
+        return pd.read_sql_query(query, conn, params=params)
+
+def init_user_db() -> None:
+    # Create per-user transactions table if it doesn't exist
+    with get_user_conn() as conn:
+        cur = conn.cursor()
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL,
+                amount REAL NOT NULL,
+                category TEXT,
+                tx_type TEXT CHECK(tx_type IN ('income','expense')) NOT NULL,
+                note TEXT,
+                date TEXT NOT NULL
+            )
+        ''')
+        # Also create a users table for authentication (simple local accounts)
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                display_name TEXT,
+                password_hash TEXT NOT NULL,
+                created_at TEXT
+            )
+        ''')
+        conn.commit()
+
+def add_user_transaction(username: str, tdate_iso: str, tx_type: str, amount: float, category: str = None, note: str = "") -> None:
+    execute_user(
+        "INSERT INTO transactions(username, amount, category, tx_type, note, date) VALUES(?, ?, ?, ?, ?, ?)",
+        (username, float(amount), category, tx_type.lower(), note.strip(), tdate_iso)
+    )
+
+def get_user_transactions(username: str, start_iso: Optional[str] = None, end_iso: Optional[str] = None) -> pd.DataFrame:
+    if start_iso and end_iso:
+        query = """
+            SELECT id, date AS date, tx_type AS type, category, amount, note
+            FROM transactions
+            WHERE username = ? AND DATE(date) >= DATE(?) AND DATE(date) <= DATE(?)
+            ORDER BY DATE(date) DESC, id DESC
+        """
+        df = fetch_user_df(query, (username, start_iso, end_iso))
+    else:
+        query = """
+            SELECT id, date AS date, tx_type AS type, category, amount, note
+            FROM transactions
+            WHERE username = ?
+            ORDER BY DATE(date) DESC, id DESC
+        """
+        df = fetch_user_df(query, (username,))
+
+    if not df.empty:
+        # Format date for display (DD-MM-YYYY)
+        df["date"] = pd.to_datetime(df["date"]).dt.strftime("%d-%m-%Y")
+        df["type"] = df["type"].str.lower()
+    return df
+
+def update_user_transaction(txn_id: int, username: str, tdate_iso: str, tx_type: str, amount: float, category: str, note: str) -> None:
+    execute_user(
+        "UPDATE transactions SET date = ?, tx_type = ?, amount = ?, category = ?, note = ? WHERE id = ? AND username = ?",
+        (tdate_iso, tx_type.lower(), float(amount), category, note.strip(), txn_id, username)
+    )
+
+def delete_user_transaction(txn_id: int, username: str) -> None:
+    execute_user("DELETE FROM transactions WHERE id = ? AND username = ?", (txn_id, username))
+
+
+# ==================== USER AUTH HELPERS (local DB) ====================
+def hash_password(password: str) -> str:
+    """Return a SHA-256 hex digest of the password. TODO: replace with bcrypt in production."""
+    return hashlib.sha256(password.encode()).hexdigest()
+
+
+def create_user(username: str, display_name: str, password: str) -> bool:
+    """Create a new user in the user DB. Returns True on success, False if user exists."""
+    now = datetime.utcnow().isoformat()
+    pw_hash = hash_password(password)
+    try:
+        execute_user(
+            "INSERT INTO users(username, display_name, password_hash, created_at) VALUES(?, ?, ?, ?)",
+            (username.strip(), display_name.strip(), pw_hash, now)
+        )
+        return True
+    except sqlite3.IntegrityError:
+        return False
+
+
+def get_user(username: str) -> Optional[Dict[str, Any]]:
+    df = fetch_user_df("SELECT id, username, display_name, password_hash, created_at FROM users WHERE username = ?", (username,))
+    if df.empty:
+        return None
+    row = df.iloc[0].to_dict()
+    return row
+
+
+def verify_user(username: str, password: str) -> bool:
+    user = get_user(username)
+    if not user:
+        return False
+    return hash_password(password) == user.get("password_hash")
+
+
 def init_db() -> None:
     with get_conn() as conn:
         cur = conn.cursor()
@@ -396,6 +575,9 @@ def get_local_ip() -> str:
     except:
         return "127.0.0.1"
 
+def get_current_username() -> Optional[str]:
+    return st.session_state.get("username") if "username" in st.session_state else None
+
 # ==================== CATEGORY FUNCTIONS ====================
 def get_categories_df() -> pd.DataFrame:
     return fetch_df("""
@@ -489,10 +671,27 @@ def render_edit_transaction_form(txn_id: int) -> None:
     The form allows editing date, type, category, amount, note and optionally the
     category emoji (which updates the category's emoji if provided).
     """
-    txn = get_transaction(txn_id)
-    if txn is None:
-        st.warning("Transaction not found.")
-        return
+    username = get_current_username()
+
+    # Prefer per-user transaction if user is authenticated
+    if username:
+        txn_df = fetch_user_df("SELECT id, date as tdate, tx_type as ttype, amount, note, category FROM transactions WHERE id = ? AND username = ?", (txn_id, username))
+        if txn_df.empty:
+            st.warning("Transaction not found.")
+            return
+        row = txn_df.iloc[0]
+        txn = {
+            'tdate': row['tdate'],
+            'ttype': row['ttype'],
+            'amount': row['amount'],
+            'note': row['note'],
+            'category': row['category']
+        }
+    else:
+        txn = get_transaction(txn_id)
+        if txn is None:
+            st.warning("Transaction not found.")
+            return
 
     st.subheader("Edit Transaction")
     cats = get_categories_df()
@@ -532,12 +731,21 @@ def render_edit_transaction_form(txn_id: int) -> None:
         cancel = st.form_submit_button("Cancel")
 
         if save:
-            category_id = cat_map.get(chosen) if chosen != "None" else None
-            # Update transaction
-            update_transaction(int(txn_id), iso(e_date), e_type.lower(), float(e_amount), category_id, e_note)
-            # If emoji provided and category selected, update the category emoji
-            if e_emoji and category_id:
-                update_category_emoji(category_id, e_emoji)
+            # If user-authenticated, update the per-user transaction row
+            if username:
+                category_name = None
+                if chosen != "None":
+                    # chosen is like '🍽️ Food & Dining' -> extract after first space
+                    category_name = chosen.split(' ', 1)[1] if ' ' in chosen else chosen
+                update_user_transaction(int(txn_id), username, iso(e_date), e_type.lower(), float(e_amount), category_name, e_note)
+            else:
+                category_id = cat_map.get(chosen) if chosen != "None" else None
+                # Update transaction in global DB
+                update_transaction(int(txn_id), iso(e_date), e_type.lower(), float(e_amount), category_id, e_note)
+                # If emoji provided and category selected, update the category emoji
+                if e_emoji and category_id:
+                    update_category_emoji(category_id, e_emoji)
+
             st.success("Transaction updated.")
             # Clear edit state and rerun
             if 'edit_txn_id' in st.session_state:
@@ -554,7 +762,11 @@ def render_delete_transaction_form(txn_id: int) -> None:
     """Render a small delete confirmation form for a transaction."""
     with st.form(f"del_txn_{txn_id}"):
         if st.form_submit_button("Delete"):
-            delete_transaction(int(txn_id))
+            username = get_current_username()
+            if username:
+                delete_user_transaction(int(txn_id), username)
+            else:
+                delete_transaction(int(txn_id))
             st.success("Transaction deleted.")
             # Ensure edit state cleared if it referenced this txn
             if st.session_state.get('edit_txn_id') == txn_id:
@@ -563,9 +775,12 @@ def render_delete_transaction_form(txn_id: int) -> None:
 
 
 # ==================== ANALYTICS FUNCTIONS ====================
-def monthly_summary(d: date) -> Tuple[float, float, float]:
+def monthly_summary(d: date, username: Optional[str] = None) -> Tuple[float, float, float]:
     start, end = month_bounds(d)
-    df = get_transactions_df(start, end)
+    if username:
+        df = get_user_transactions(username, start, end)
+    else:
+        df = get_transactions_df(start, end)
     if df.empty:
         return 0.0, 0.0, 0.0
     income = df[df["type"] == "income"]["amount"].sum()
@@ -573,7 +788,21 @@ def monthly_summary(d: date) -> Tuple[float, float, float]:
     balance = income - expense
     return float(income), float(expense), float(balance)
 
-def get_category_summary(start_iso: str, end_iso: str, ttype: str = "expense") -> pd.DataFrame:
+def get_category_summary(start_iso: str, end_iso: str, ttype: str = "expense", username: Optional[str] = None) -> pd.DataFrame:
+    # If username provided, compute category summary from per-user transactions
+    if username:
+        df = get_user_transactions(username, start_iso, end_iso)
+        if df.empty:
+            return pd.DataFrame(columns=["name", "emoji", "color", "budget_limit", "total"])
+        grp = df[df["type"] == ttype].groupby("category")["amount"].sum().reset_index()
+        grp = grp.rename(columns={"category": "name", "amount": "total"})
+        # Attach placeholder columns for emoji/color/budget_limit to keep compatibility
+        grp["emoji"] = ""
+        grp["color"] = "#667eea"
+        grp["budget_limit"] = 0
+        grp = grp[["name", "emoji", "color", "budget_limit", "total"]]
+        return grp.sort_values("total", ascending=False)
+
     query = """
         SELECT c.name, c.emoji, c.color, c.budget_limit,
                COALESCE(SUM(t.amount), 0) as total
@@ -588,7 +817,20 @@ def get_category_summary(start_iso: str, end_iso: str, ttype: str = "expense") -
     """
     return fetch_df(query, (ttype, start_iso, end_iso))
 
-def get_daily_summary(start_iso: str, end_iso: str) -> pd.DataFrame:
+def get_daily_summary(start_iso: str, end_iso: str, username: Optional[str] = None) -> pd.DataFrame:
+    # If username provided, compute daily summary from per-user transactions
+    if username:
+        df = get_user_transactions(username, start_iso, end_iso)
+        if df.empty:
+            return pd.DataFrame(columns=["date", "income", "expense"])
+        df["date"] = pd.to_datetime(df["date"], dayfirst=True).dt.date
+        inc = df[df["type"] == "income"].groupby("date")["amount"].sum().reset_index().rename(columns={"amount": "income"})
+        exp = df[df["type"] == "expense"].groupby("date")["amount"].sum().reset_index().rename(columns={"amount": "expense"})
+        res = pd.merge(inc, exp, on="date", how="outer").fillna(0)
+        res = res.sort_values("date")
+        res["date"] = pd.to_datetime(res["date"]).dt.date
+        return res
+
     query = """
         SELECT DATE(tdate) as date,
                SUM(CASE WHEN ttype = 'income' THEN amount ELSE 0 END) as income,
@@ -691,11 +933,15 @@ def create_bar_chart(df: pd.DataFrame, title: str) -> go.Figure:
 
 # ==================== PAGE: DASHBOARD ====================
 def page_dashboard(filters: Dict):
+    # === PROTECTED PAGE: Require login ===
+    require_login()
+    
     st.header("💎 Dashboard")
     
     # Top metrics
     today = date.today()
-    income, expense, balance = monthly_summary(today)
+    username = get_current_username()
+    income, expense, balance = monthly_summary(today, username)
     
     col1, col2, col3, col4 = st.columns(4)
     with col1:
@@ -719,7 +965,7 @@ def page_dashboard(filters: Dict):
     
     with col1:
         # Expense breakdown
-        cat_summary = get_category_summary(iso(filters["start"]), iso(filters["end"]), "expense")
+        cat_summary = get_category_summary(iso(filters["start"]), iso(filters["end"]), "expense", username)
         if not cat_summary.empty:
             fig = create_donut_chart(cat_summary, "Expense Breakdown")
             if fig:
@@ -727,7 +973,7 @@ def page_dashboard(filters: Dict):
     
     with col2:
         # Daily trend
-        daily = get_daily_summary(iso(filters["start"]), iso(filters["end"]))
+        daily = get_daily_summary(iso(filters["start"]), iso(filters["end"]), username)
         if not daily.empty:
             fig = create_line_chart(daily, "Daily Cash Flow")
             if fig:
@@ -737,6 +983,9 @@ def page_dashboard(filters: Dict):
 
 # ==================== PAGE: ADD TRANSACTION ====================
 def page_add_transaction():
+    # === PROTECTED PAGE: Require login ===
+    require_login()
+    
     st.header("➕ Add Transaction")
 
     # Use a Streamlit form so inputs are submitted together
@@ -750,7 +999,8 @@ def page_add_transaction():
 
         with col2:
             cats = get_categories_df()
-            cat_map = {f"{r['emoji']} {r['name']}": r['id'] for _, r in cats.iterrows()}
+            # Map display string -> category name for per-user storage
+            cat_map = {f"{r['emoji']} {r['name']}": r['name'] for _, r in cats.iterrows()}
             cat_options = ["None"] + list(cat_map.keys())
             chosen = st.selectbox("Category", cat_options, index=0)
 
@@ -765,8 +1015,25 @@ def page_add_transaction():
             if amount <= 0:
                 st.error("Amount must be greater than 0")
             else:
-                category_id = cat_map.get(chosen) if chosen != "None" else None
-                add_transaction(iso(tdate), ttype.lower(), amount, category_id, note)
+                username = get_current_username()
+                if chosen != "None":
+                    category_name = cat_map.get(chosen)
+                else:
+                    category_name = None
+
+                if username:
+                    add_user_transaction(username, iso(tdate), ttype.lower(), amount, category_name, note)
+                else:
+                    # fallback to global DB using category id lookup
+                    # find id by category name if present
+                    chosen_id = None
+                    for _, r in cats.iterrows():
+                        display = f"{r['emoji']} {r['name']}"
+                        if display == chosen:
+                            chosen_id = r['id']
+                            break
+                    add_transaction(iso(tdate), ttype.lower(), amount, chosen_id, note)
+
                 st.success(f"✅ {ttype} of ₹{amount:,.0f} added successfully!")
                 st.rerun()
 
@@ -776,33 +1043,41 @@ def page_add_transaction():
 
 # ==================== PAGE: ANALYTICS ====================
 def page_analytics(filters: Dict):
+    # === PROTECTED PAGE: Require login ===
+    require_login()
+    
     st.header("📊 Analytics")
+    username = get_current_username()
     
     # Expense vs Income comparison
     col1, col2 = st.columns(2)
     
     with col1:
-        expense_cat = get_category_summary(iso(filters["start"]), iso(filters["end"]), "expense")
+        expense_cat = get_category_summary(iso(filters["start"]), iso(filters["end"]), "expense", username)
         fig = create_bar_chart(expense_cat, "Expense by Category")
         if fig:
             st.plotly_chart(fig, use_container_width=True)
     
     with col2:
-        income_cat = get_category_summary(iso(filters["start"]), iso(filters["end"]), "income")
+        income_cat = get_category_summary(iso(filters["start"]), iso(filters["end"]), "income", username)
         fig = create_bar_chart(income_cat, "Income by Category")
         if fig:
             st.plotly_chart(fig, use_container_width=True)
     
     # Monthly comparison
     st.subheader("Monthly Trend")
-    daily = get_daily_summary(iso(filters["start"]), iso(filters["end"]))
+    daily = get_daily_summary(iso(filters["start"]), iso(filters["end"]), username)
     fig = create_line_chart(daily, "Income vs Expense Over Time")
     if fig:
         st.plotly_chart(fig, use_container_width=True)
     
     # Statistics
     st.subheader("📈 Statistics")
-    df = get_transactions_df(iso(filters["start"]), iso(filters["end"]))
+    # Use per-user transactions if authenticated
+    if username:
+        df = get_user_transactions(username, iso(filters["start"]), iso(filters["end"]))
+    else:
+        df = get_transactions_df(iso(filters["start"]), iso(filters["end"]))
     
     if not df.empty:
         col1, col2, col3 = st.columns(3)
@@ -821,9 +1096,16 @@ def page_analytics(filters: Dict):
 
 # ==================== PAGE: HISTORY ====================
 def page_history(filters: Dict):
+    # === PROTECTED PAGE: Require login ===
+    require_login()
+    
     st.header("📚 Transaction History")
     
-    df = get_transactions_df(iso(filters["start"]), iso(filters["end"]))
+    username = get_current_username()
+    if username:
+        df = get_user_transactions(username, iso(filters["start"]), iso(filters["end"]))
+    else:
+        df = get_transactions_df(iso(filters["start"]), iso(filters["end"]))
     
     if filters.get("category") and filters["category"] != "All":
         df = df[df["category"] == filters["category"]]
@@ -888,7 +1170,10 @@ def page_history(filters: Dict):
                 with row_col2:
                     with st.form(f"card_del_{int(row['id'])}"):
                         if st.form_submit_button("Delete"):
-                            delete_transaction(int(row['id']))
+                            if username:
+                                delete_user_transaction(int(row['id']), username)
+                            else:
+                                delete_transaction(int(row['id']))
                             st.success("Transaction deleted.")
                             if st.session_state.get('edit_txn_id') == int(row['id']):
                                 del st.session_state['edit_txn_id']
@@ -929,7 +1214,10 @@ def page_history(filters: Dict):
                 with action_col2:
                     with st.form(f"del_txn_{int(row['id'])}"):
                         if st.form_submit_button("🗑️", help="Delete transaction"):
-                            delete_transaction(int(row['id']))
+                            if username:
+                                delete_user_transaction(int(row['id']), username)
+                            else:
+                                delete_transaction(int(row['id']))
                             st.success("Transaction deleted.")
                             if st.session_state.get('edit_txn_id') == int(row['id']):
                                 del st.session_state['edit_txn_id']
@@ -938,6 +1226,9 @@ def page_history(filters: Dict):
 
 # ==================== PAGE: SETTINGS ====================
 def page_settings():
+    # === PROTECTED PAGE: Require login ===
+    require_login()
+    
     st.header("⚙️ Settings")
     
     tabs = st.tabs(["Categories", "Budget Limits", "Export"])
@@ -1005,7 +1296,11 @@ def page_settings():
     
     with tabs[2]:
         st.subheader("Export Data")
-        df = get_transactions_df("2000-01-01", "2100-12-31")
+        username = get_current_username()
+        if username:
+            df = get_user_transactions(username, "2000-01-01", "2100-12-31")
+        else:
+            df = get_transactions_df("2000-01-01", "2100-12-31")
         
         if not df.empty:
             # CSV export
@@ -1030,109 +1325,260 @@ def page_settings():
 
 # ==================== SIDEBAR & NAVIGATION ====================
 def main():
+    # ========================================
+    # 1. INITIALIZE SESSION STATE (at app startup)
+    # ========================================
+    init_session_state()
+    
+    # ========================================
+    # 2. INITIALIZE DATABASES
+    # ========================================
     ensure_schema()
     seed_defaults()
-    
-    # Sidebar navigation
-    with st.sidebar:
-        # Header with logo
-        st.markdown("""
-        <div style='text-align: center; padding: 20px 0;'>
-            <h1 style='font-size: 2.5em; background: linear-gradient(90deg, #667eea 0%, #764ba2 100%); 
-                        -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin: 0;'>💎</h1>
-            <h2 style='color: #64b5f6; margin: 10px 0 5px; font-size: 1.5em;'>Budget Manager</h2>
-            <p style='color: #9db4c8; margin: 0; font-size: 0.9em;'>Premium Finance App</p>
-        </div>
-        """, unsafe_allow_html=True)
-        
-        st.divider()
-        
-        # Navigation menu with icons
-        st.markdown("<h3 style='color: #64b5f6; text-align: center; margin-top: 20px;'>📱 Navigation</h3>", 
-                   unsafe_allow_html=True)
-        
-        page = st.radio(
-            "Go to",
-            ["💎 Dashboard", "➕ Add Transaction", "📊 Analytics", "📚 History", "⚙️ Settings"],
-            index=0,
-            label_visibility="collapsed"
-        )
-        
-        # Clean up the page name for routing
-        page = page.split(" ", 1)[1] if " " in page else page
-        
-        st.divider()
-        
-        # Filters section
-        st.markdown("<h3 style='color: #64b5f6;'>🎯 Filters</h3>", unsafe_allow_html=True)
-        
-        today = date.today()
-        default_start, default_end = month_bounds(today)
-        
-        col1, col2 = st.columns(2)
-        with col1:
-            start = st.date_input(
-                "From",
-                value=datetime.strptime(default_start, "%Y-%m-%d").date(),
-                label_visibility="collapsed"
-            )
-        with col2:
-            end = st.date_input(
-                "To",
-                value=datetime.strptime(default_end, "%Y-%m-%d").date(),
-                label_visibility="collapsed"
-            )
-        
-        cats_df = get_categories_df()
-        cat_options = ["All"] + [row["name"] for _, row in cats_df.iterrows()]
-        category = st.selectbox("Category", cat_options, index=0, label_visibility="collapsed")
-        
-        search = st.text_input("🔍 Search", placeholder="Find transactions...")
-        
-        filters = {
-            "start": start,
-            "end": end,
-            "category": category if category != "All" else None,
-            "search": search
+    init_user_db()
+
+    # ========================================
+    # 3. SETUP OPTIONAL AUTHENTICATOR
+    # ========================================
+    demo_credentials = None
+    if Hasher is not None:
+        try:
+            demo_hashes = Hasher(["password123", "secret123"]).generate()
+        except TypeError:
+            demo_hashes = [hashlib.sha256(p.encode()).hexdigest() for p in ["password123", "secret123"]]
+
+        demo_credentials = {
+            "usernames": {
+                "alice": {"name": "Alice", "password": demo_hashes[0]},
+                "bob": {"name": "Bob", "password": demo_hashes[1]}
+            }
         }
-        
-        st.divider()
-        
-        # Network info section
-        st.markdown("<h3 style='color: #64b5f6;'>🌐 Quick Info</h3>", unsafe_allow_html=True)
-        
-        with st.expander("📡 Network Access", expanded=False):
-            local_ip = get_local_ip()
-            port = int(os.environ.get("STREAMLIT_SERVER_PORT", 8501))
+
+    cookie_name = st.secrets.get("cookie_name", {}).get("name") if isinstance(st.secrets, dict) else None
+    cookie_key = st.secrets.get("cookie_key") if isinstance(st.secrets, dict) else None
+    if not cookie_name:
+        cookie_name = "premium_budget_cookie"
+    if not cookie_key:
+        cookie_key = "change-me-please"
+
+    authenticator = None
+    if stauth is not None and demo_credentials is not None:
+        try:
+            authenticator = stauth.Authenticate(
+                demo_credentials,
+                cookie_name=cookie_name,
+                key=cookie_key,
+                cookie_expiry_days=30,
+            )
+        except Exception:
+            authenticator = None
+
+    # ========================================
+    # 4. CHECK LOGIN STATUS AND ROUTE
+    # ========================================
+    
+    # If user is logged in, show dashboard UI
+    if is_logged_in():
+        # ====== LOGGED-IN STATE: Show sidebar navigation & pages ======
+        with st.sidebar:
+            # Account section with logout
+            st.markdown(f"### 👤 Account: {st.session_state.get('username')}")
+            if st.button("🚪 Logout", key="logout_btn"):
+                logout_user()
+                st.rerun()
+
+            # Header with logo
+            st.markdown("""
+            <div style='text-align: center; padding: 20px 0;'>
+                <h1 style='font-size: 2.5em; background: linear-gradient(90deg, #667eea 0%, #764ba2 100%); 
+                            -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin: 0;'>💎</h1>
+                <h2 style='color: #64b5f6; margin: 10px 0 5px; font-size: 1.5em;'>Budget Manager</h2>
+                <p style='color: #9db4c8; margin: 0; font-size: 0.9em;'>Premium Finance App</p>
+            </div>
+            """, unsafe_allow_html=True)
+
+            st.divider()
+
+            # Navigation menu with icons
+            st.markdown("<h3 style='color: #64b5f6; text-align: center; margin-top: 20px;'>📱 Navigation</h3>", 
+                       unsafe_allow_html=True)
             
-            st.markdown(f"""
-            <div style='background: #2d3436; padding: 12px; border-radius: 8px; border-left: 4px solid #667eea;'>
-                <p style='margin: 8px 0; color: #9db4c8;'><strong>Local:</strong></p>
-                <code style='color: #64b5f6;'>http://localhost:{port}</code>
-                <p style='margin: 8px 0; color: #9db4c8; margin-top: 12px;'><strong>LAN:</strong></p>
-                <code style='color: #64b5f6;'>http://{local_ip}:{port}</code>
+            page = st.radio(
+                "Go to",
+                ["💎 Dashboard", "➕ Add Transaction", "📊 Analytics", "📚 History", "⚙️ Settings"],
+                index=0,
+                label_visibility="collapsed"
+            )
+            
+            # Clean up the page name for routing
+            page = page.split(" ", 1)[1] if " " in page else page
+            
+            st.divider()
+            
+            # Filters section
+            st.markdown("<h3 style='color: #64b5f6;'>🎯 Filters</h3>", unsafe_allow_html=True)
+            
+            today = date.today()
+            default_start, default_end = month_bounds(today)
+            
+            col1, col2 = st.columns(2)
+            with col1:
+                start = st.date_input(
+                    "From",
+                    value=datetime.strptime(default_start, "%Y-%m-%d").date(),
+                    label_visibility="collapsed"
+                )
+            with col2:
+                end = st.date_input(
+                    "To",
+                    value=datetime.strptime(default_end, "%Y-%m-%d").date(),
+                    label_visibility="collapsed"
+                )
+            
+            cats_df = get_categories_df()
+            cat_options = ["All"] + [row["name"] for _, row in cats_df.iterrows()]
+            category = st.selectbox("Category", cat_options, index=0, label_visibility="collapsed")
+            
+            search = st.text_input("🔍 Search", placeholder="Find transactions...")
+            
+            filters = {
+                "start": start,
+                "end": end,
+                "category": category if category != "All" else None,
+                "search": search
+            }
+            
+            st.divider()
+            
+            # Network info section
+            st.markdown("<h3 style='color: #64b5f6;'>🌐 Quick Info</h3>", unsafe_allow_html=True)
+            
+            with st.expander("📡 Network Access", expanded=False):
+                local_ip = get_local_ip()
+                port = int(os.environ.get("STREAMLIT_SERVER_PORT", 8501))
+                
+                st.markdown(f"""
+                <div style='background: #2d3436; padding: 12px; border-radius: 8px; border-left: 4px solid #667eea;'>
+                    <p style='margin: 8px 0; color: #9db4c8;'><strong>Local:</strong></p>
+                    <code style='color: #64b5f6;'>http://localhost:{port}</code>
+                    <p style='margin: 8px 0; color: #9db4c8; margin-top: 12px;'><strong>LAN:</strong></p>
+                    <code style='color: #64b5f6;'>http://{local_ip}:{port}</code>
+                </div>
+                """, unsafe_allow_html=True)
+            
+            # Footer with version
+            st.markdown("""
+            <div style='text-align: center; padding: 20px 0 0; margin-top: 40px; border-top: 1px solid #667eea;'>
+                <p style='color: #6b7280; font-size: 0.85em; margin: 10px 0;'>v2.0 Premium Edition</p>
+                <p style='color: #6b7280; font-size: 0.8em; margin: 0;'>Made with ❤️ using Streamlit</p>
             </div>
             """, unsafe_allow_html=True)
         
-        # Footer with version
+        # Page routing
+        if page == "Dashboard":
+            page_dashboard(filters)
+        elif page == "Add Transaction":
+            page_add_transaction()
+        elif page == "Analytics":
+            page_analytics(filters)
+        elif page == "History":
+            page_history(filters)
+        elif page == "Settings":
+            page_settings()
+    
+    else:
+        # ====== NOT LOGGED-IN STATE: Show login/signup UI only ======
+        st.sidebar.markdown("### 🔐 Account")
+        auth_mode = st.sidebar.radio("Action", ["Login", "Sign Up"], index=0, key="auth_mode_radio")
+
+        if auth_mode == "Login":
+            st.sidebar.markdown("#### Local Login")
+            input_user = st.sidebar.text_input("Username", key="local_login_user")
+            input_pw = st.sidebar.text_input("Password", type="password", key="local_login_pw")
+            if st.sidebar.button("🔓 Login", key="local_login_btn"):
+                if not input_user or not input_pw:
+                    st.sidebar.error("⚠️ Please enter both username and password.")
+                elif verify_user(input_user, input_pw):
+                    login_user(input_user)
+                    st.sidebar.success(f"✅ Welcome, {input_user}!")
+                    st.rerun()
+                else:
+                    st.sidebar.error("❌ Invalid username or password. Please try again.")
+
+            if authenticator is not None:
+                st.sidebar.markdown("---")
+                if st.sidebar.button("Login with Streamlit-Authenticator", key="stauth_login_btn"):
+                    import inspect
+                    res = None
+                    try:
+                        sig = inspect.signature(authenticator.login)
+                        params = [p for p in sig.parameters.keys() if p != 'self']
+                        arg_map = { 'location': 'main', 'name': 'Login', 'label': 'Login' }
+                        pos_args = [arg_map[p] for p in params if p in arg_map]
+                        try:
+                            res = authenticator.login(*pos_args)
+                        except Exception:
+                            try:
+                                res = authenticator.login(location='main')
+                            except Exception:
+                                try:
+                                    res = authenticator.login('main')
+                                except Exception:
+                                    res = None
+                    except Exception:
+                        try:
+                            res = authenticator.login('Login', 'main')
+                        except Exception:
+                            res = None
+
+                    if res:
+                        try:
+                            name, auth_status, st_username = res
+                            if auth_status:
+                                login_user(st_username)
+                                st.rerun()
+                            else:
+                                st.sidebar.error('❌ Streamlit-Authenticator: login failed')
+                        except Exception:
+                            st.sidebar.error('❌ Streamlit-Authenticator: unexpected response')
+
+        else:
+            st.sidebar.markdown("#### Create New Account")
+            new_user = st.sidebar.text_input("Choose a username", key="signup_user")
+            new_name = st.sidebar.text_input("Display name (optional)", key="signup_name")
+            new_pw = st.sidebar.text_input("Password", type="password", key="signup_pw")
+            new_pw2 = st.sidebar.text_input("Confirm Password", type="password", key="signup_pw2")
+            if st.sidebar.button("✍️ Create Account", key="signup_create_btn"):
+                if not new_user or not new_pw:
+                    st.sidebar.error("⚠️ Username and password are required")
+                elif new_pw != new_pw2:
+                    st.sidebar.error("⚠️ Passwords do not match")
+                elif len(new_user) < 3:
+                    st.sidebar.error("⚠️ Username must be at least 3 characters")
+                elif len(new_pw) < 6:
+                    st.sidebar.error("⚠️ Password must be at least 6 characters")
+                else:
+                    created = create_user(new_user, new_name or new_user, new_pw)
+                    if created:
+                        st.sidebar.success("✅ Account created successfully! You are now logged in.")
+                        login_user(new_user)
+                        st.rerun()
+                    else:
+                        st.sidebar.error("⚠️ Username already exists. Choose another.")
+
+        # Welcome screen for unauthenticated users
         st.markdown("""
-        <div style='text-align: center; padding: 20px 0 0; margin-top: 40px; border-top: 1px solid #667eea;'>
-            <p style='color: #6b7280; font-size: 0.85em; margin: 10px 0;'>v2.0 Premium Edition</p>
-            <p style='color: #6b7280; font-size: 0.8em; margin: 0;'>Made with ❤️ using Streamlit</p>
+        <div style='text-align: center; padding: 40px 20px;'>
+            <h1 style='color: #64b5f6; font-size: 2.5em; margin-bottom: 20px;'>💎 Premium Budget Manager</h1>
+            <p style='color: #d0d0d0; font-size: 1.1em; margin-bottom: 40px;'>
+                Manage your finances with advanced analytics and beautiful charts.
+            </p>
+            <div style='background: #1a1a2e; padding: 30px; border-radius: 12px; border: 2px solid #667eea; max-width: 600px; margin: 0 auto;'>
+                <p style='color: #9db4c8; font-size: 1em;'>👈 Use the sidebar to login or create a new account to get started.</p>
+            </div>
         </div>
         """, unsafe_allow_html=True)
-    
-    # Page routing
-    if page == "Dashboard":
-        page_dashboard(filters)
-    elif page == "Add Transaction":
-        page_add_transaction()
-    elif page == "Analytics":
-        page_analytics(filters)
-    elif page == "History":
-        page_history(filters)
-    elif page == "Settings":
-        page_settings()
+
 
 if __name__ == "__main__":
     main()
